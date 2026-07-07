@@ -102,6 +102,63 @@ class KingbaseAgentTest extends JdbcFakeExecutionBehaviorTest {
     }
 
     @Test
+    void regularListSchemasFallsBackToPgNamespace() {
+        List<String> sql = new ArrayList<>();
+        KingbaseAgent agent = new KingbaseAgent();
+        TestSupport.setPrivateConnection(agent, preparedConnectionWithFailure(sql, "sys_namespace", resultSet(
+            new String[]{"schema_name"},
+            new Object[][]{{"public"}, {"pg_catalog"}}
+        )));
+
+        List<String> schemas = agent.listSchemas();
+
+        Assertions.assertEquals(Arrays.asList("public", "pg_catalog"), schemas);
+        Assertions.assertTrue(sql.get(0).contains("FROM sys_namespace"), sql.get(0));
+        Assertions.assertTrue(sql.get(1).contains("FROM pg_namespace"), sql.get(1));
+    }
+
+    @Test
+    void regularListTablesFallsBackToPgCatalog() {
+        List<String> sql = new ArrayList<>();
+        KingbaseAgent agent = new KingbaseAgent();
+        TestSupport.setPrivateConnection(agent, preparedConnectionWithFailure(sql, "sys_catalog.sys_class", resultSet(
+            new String[]{"table_name", "table_type", "table_comment"},
+            new Object[][]{{"users", "TABLE", null}}
+        )));
+
+        List<TableInfo> tables = agent.listTables("public");
+
+        Assertions.assertEquals(1, tables.size());
+        Assertions.assertEquals("users", tables.get(0).getName());
+        Assertions.assertTrue(sql.get(0).contains("FROM sys_catalog.sys_class"), sql.get(0));
+        Assertions.assertTrue(sql.get(1).contains("FROM pg_class"), sql.get(1));
+    }
+
+    @Test
+    void regularListObjectsFallsBackToPgProc() {
+        List<String> sql = new ArrayList<>();
+        KingbaseAgent agent = new KingbaseAgent();
+        // listObjects calls listTables first, then queries routines.
+        // Both sys_catalog.sys_class and sys_catalog.sys_proc fail, falling back to pg_*.
+        TestSupport.setPrivateConnection(agent, preparedConnectionWithFailure(sql, "sys_catalog", resultSet(
+            new String[]{"table_name", "table_type", "table_comment"},
+            new Object[][]{}
+        )));
+
+        List<ObjectInfo> objects = agent.listObjects("public");
+
+        // Verify that sys_catalog queries were attempted and pg_* fallback was used
+        boolean hasSysClassAttempt = sql.stream().anyMatch(s -> s.contains("sys_catalog.sys_class"));
+        boolean hasPgClassFallback = sql.stream().anyMatch(s -> s.contains("pg_class"));
+        boolean hasSysProcAttempt = sql.stream().anyMatch(s -> s.contains("sys_catalog.sys_proc"));
+        boolean hasPgProcFallback = sql.stream().anyMatch(s -> s.contains("pg_proc"));
+        Assertions.assertTrue(hasSysClassAttempt, "Should attempt sys_catalog.sys_class first");
+        Assertions.assertTrue(hasPgClassFallback, "Should fall back to pg_class");
+        Assertions.assertTrue(hasSysProcAttempt, "Should attempt sys_catalog.sys_proc first");
+        Assertions.assertTrue(hasPgProcFallback, "Should fall back to pg_proc");
+    }
+
+    @Test
     void regularListSchemasKeepsKingbaseSystemSchemas() {
         List<String> sql = new ArrayList<>();
         KingbaseAgent agent = new KingbaseAgent();

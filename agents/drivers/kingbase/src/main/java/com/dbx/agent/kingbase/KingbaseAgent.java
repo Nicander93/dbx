@@ -82,27 +82,42 @@ public final class KingbaseAgent extends PostgresLikeAgent {
     @Override
     public List<String> listSchemas() {
         return unchecked(() -> {
-            List<String> result = new ArrayList<>();
-            String sql = isMysqlCompatMode()
-                ? "SELECT schema_name " +
+            if (isMysqlCompatMode()) {
+                return querySchemas(
+                    "SELECT schema_name " +
                     "FROM information_schema.schemata " +
                     "WHERE UPPER(schema_name) <> 'INFORMATION_SCHEMA' " +
                     "AND UPPER(schema_name) NOT LIKE 'SYS%' " +
                     "AND UPPER(schema_name) NOT LIKE 'XLOG%' " +
                     "ORDER BY schema_name"
-                : "SELECT nspname AS schema_name " +
-                    "FROM sys_namespace " +
-                    "WHERE nspname NOT LIKE 'sys_temp_%' " +
-                    "AND nspname NOT LIKE 'sys_toast_temp_%' " +
-                    "ORDER BY nspname";
-            try (PreparedStatement stmt = requireConnected().prepareStatement(sql);
-                 ResultSet rs = stmt.executeQuery()) {
-                while (rs.next()) {
-                    result.add(rs.getString("schema_name"));
+                );
+            }
+            for (String sql : List.of(
+                "SELECT nspname AS schema_name FROM sys_namespace " +
+                    "WHERE nspname NOT LIKE 'sys_temp_%' AND nspname NOT LIKE 'sys_toast_temp_%' ORDER BY nspname",
+                "SELECT nspname AS schema_name FROM pg_namespace " +
+                    "WHERE nspname NOT LIKE 'pg_temp_%' AND nspname NOT LIKE 'pg_toast_temp_%' ORDER BY nspname"
+            )) {
+                try {
+                    List<String> result = querySchemas(sql);
+                    if (!result.isEmpty()) return result;
+                } catch (Exception ignored) {
+                    // Kingbase catalog names differ across versions.
                 }
             }
-            return result;
+            return Collections.emptyList();
         });
+    }
+
+    private List<String> querySchemas(String sql) throws Exception {
+        List<String> result = new ArrayList<>();
+        try (PreparedStatement stmt = requireConnected().prepareStatement(sql);
+             ResultSet rs = stmt.executeQuery()) {
+            while (rs.next()) {
+                result.add(rs.getString("schema_name"));
+            }
+        }
+        return result;
     }
 
     @Override
@@ -111,35 +126,54 @@ public final class KingbaseAgent extends PostgresLikeAgent {
             return listTables(schema, "table_type IN ('BASE TABLE', 'VIEW')");
         }
         return unchecked(() -> {
-            List<TableInfo> result = new ArrayList<>();
-            String sql = "SELECT c.relname AS table_name, " +
-                "CASE c.relkind " +
-                "WHEN 'r' THEN 'TABLE' " +
-                "WHEN 'p' THEN 'TABLE' " +
-                "WHEN 'v' THEN 'VIEW' " +
-                "WHEN 'm' THEN 'MATERIALIZED_VIEW' " +
-                "WHEN 'f' THEN 'FOREIGN_TABLE' " +
-                "ELSE 'TABLE' END AS table_type, " +
-                "d.description AS table_comment " +
-                "FROM sys_catalog.sys_class c " +
-                "JOIN sys_catalog.sys_namespace n ON n.oid = c.relnamespace " +
-                "LEFT JOIN sys_catalog.sys_description d ON d.objoid = c.oid AND d.objsubid = 0 " +
-                "WHERE n.nspname = ? AND c.relkind IN ('r','p','v','m','f') " +
-                "ORDER BY c.relname";
-            try (PreparedStatement stmt = requireConnected().prepareStatement(sql)) {
-                stmt.setString(1, effectiveSchema(schema));
-                try (ResultSet rs = stmt.executeQuery()) {
-                    while (rs.next()) {
-                        result.add(new TableInfo(
-                            rs.getString("table_name"),
-                            normalizeTableType(rs.getString("table_type")),
-                            rs.getString("table_comment")
-                        ));
-                    }
+            String effective = effectiveSchema(schema);
+            for (String sql : List.of(
+                buildListTablesSql("sys_catalog.sys_class", "sys_catalog.sys_namespace", "sys_catalog.sys_description"),
+                buildListTablesSql("pg_class", "pg_namespace", "pg_description")
+            )) {
+                try {
+                    List<TableInfo> result = queryListTables(sql, effective);
+                    if (!result.isEmpty()) return result;
+                } catch (Exception ignored) {
+                    // Kingbase catalog names differ across versions.
                 }
             }
-            return result;
+            return Collections.emptyList();
         });
+    }
+
+    private static String buildListTablesSql(String classTable, String nsTable, String descTable) {
+        return "SELECT c.relname AS table_name, " +
+            "CASE c.relkind " +
+            "WHEN 'r' THEN 'TABLE' " +
+            "WHEN 'p' THEN 'TABLE' " +
+            "WHEN 'v' THEN 'VIEW' " +
+            "WHEN 'm' THEN 'MATERIALIZED_VIEW' " +
+            "WHEN 'f' THEN 'FOREIGN_TABLE' " +
+            "ELSE 'TABLE' END AS table_type, " +
+            "d.description AS table_comment " +
+            "FROM " + classTable + " c " +
+            "JOIN " + nsTable + " n ON n.oid = c.relnamespace " +
+            "LEFT JOIN " + descTable + " d ON d.objoid = c.oid AND d.objsubid = 0 " +
+            "WHERE n.nspname = ? AND c.relkind IN ('r','p','v','m','f') " +
+            "ORDER BY c.relname";
+    }
+
+    private List<TableInfo> queryListTables(String sql, String schema) throws Exception {
+        List<TableInfo> result = new ArrayList<>();
+        try (PreparedStatement stmt = requireConnected().prepareStatement(sql)) {
+            stmt.setString(1, schema);
+            try (ResultSet rs = stmt.executeQuery()) {
+                while (rs.next()) {
+                    result.add(new TableInfo(
+                        rs.getString("table_name"),
+                        normalizeTableType(rs.getString("table_type")),
+                        rs.getString("table_comment")
+                    ));
+                }
+            }
+        }
+        return result;
     }
 
     @Override
@@ -162,22 +196,44 @@ public final class KingbaseAgent extends PostgresLikeAgent {
 
     private List<TableInfo> queryRegularTables(String schema, MetadataListConstraints constraints) {
         return unchecked(() -> {
+            String effective = effectiveSchema(schema);
+            for (String baseSql : List.of(
+                buildRegularTablesSql("sys_catalog.sys_class", "sys_catalog.sys_namespace", "sys_catalog.sys_description"),
+                buildRegularTablesSql("pg_class", "pg_namespace", "pg_description")
+            )) {
+                try {
+                    List<TableInfo> result = queryFilteredTables(baseSql, effective, constraints);
+                    if (!result.isEmpty() || !constraints.hasFilter()) return result;
+                } catch (Exception ignored) {
+                    // Kingbase catalog names differ across versions.
+                }
+            }
+            return Collections.emptyList();
+        });
+    }
+
+    private static String buildRegularTablesSql(String classTable, String nsTable, String descTable) {
+        return "SELECT c.relname AS table_name, " +
+            "CASE c.relkind " +
+            "WHEN 'r' THEN 'TABLE' " +
+            "WHEN 'p' THEN 'TABLE' " +
+            "WHEN 'v' THEN 'VIEW' " +
+            "WHEN 'm' THEN 'MATERIALIZED_VIEW' " +
+            "WHEN 'f' THEN 'FOREIGN_TABLE' " +
+            "ELSE 'TABLE' END AS table_type, " +
+            "d.description AS table_comment " +
+            "FROM " + classTable + " c " +
+            "JOIN " + nsTable + " n ON n.oid = c.relnamespace " +
+            "LEFT JOIN " + descTable + " d ON d.objoid = c.oid AND d.objsubid = 0 " +
+            "WHERE n.nspname = ? AND c.relkind IN ('r','p','v','m','f')";
+    }
+
+    private List<TableInfo> queryFilteredTables(String baseSql, String schema, MetadataListConstraints constraints) {
+        return unchecked(() -> {
             List<TableInfo> result = new ArrayList<>();
             List<Object> args = new ArrayList<>();
-            StringBuilder sql = new StringBuilder("SELECT c.relname AS table_name, ")
-                .append("CASE c.relkind ")
-                .append("WHEN 'r' THEN 'TABLE' ")
-                .append("WHEN 'p' THEN 'TABLE' ")
-                .append("WHEN 'v' THEN 'VIEW' ")
-                .append("WHEN 'm' THEN 'MATERIALIZED_VIEW' ")
-                .append("WHEN 'f' THEN 'FOREIGN_TABLE' ")
-                .append("ELSE 'TABLE' END AS table_type, ")
-                .append("d.description AS table_comment ")
-                .append("FROM sys_catalog.sys_class c ")
-                .append("JOIN sys_catalog.sys_namespace n ON n.oid = c.relnamespace ")
-                .append("LEFT JOIN sys_catalog.sys_description d ON d.objoid = c.oid AND d.objsubid = 0 ")
-                .append("WHERE n.nspname = ? AND c.relkind IN ('r','p','v','m','f')");
-            args.add(effectiveSchema(schema));
+            StringBuilder sql = new StringBuilder(baseSql);
+            args.add(schema);
             appendRelkindPredicate(sql, args, constraints);
             MetadataSqlSupport.appendNameFilter(sql, args, "c.relname", constraints);
             sql.append(" ORDER BY c.relname");
@@ -232,29 +288,49 @@ public final class KingbaseAgent extends PostgresLikeAgent {
                 return result;
             }
 
-            String sql = "SELECT p.proname AS routine_name, " +
-                "CASE p.prokind WHEN 'p' THEN 'PROCEDURE' ELSE 'FUNCTION' END AS routine_type, " +
-                "d.description AS routine_comment " +
-                "FROM sys_catalog.sys_proc p " +
-                "JOIN sys_catalog.sys_namespace n ON n.oid = p.pronamespace " +
-                "LEFT JOIN sys_catalog.sys_description d ON d.objoid = p.oid AND d.objsubid = 0 " +
-                "WHERE n.nspname = ? AND p.prokind IN ('p','f') " +
-                "ORDER BY p.proname";
-            try (PreparedStatement stmt = requireConnected().prepareStatement(sql)) {
-                stmt.setString(1, effectiveSchema);
-                try (ResultSet rs = stmt.executeQuery()) {
-                    while (rs.next()) {
-                        result.add(new ObjectInfo(
-                            rs.getString("routine_name"),
-                            rs.getString("routine_type"),
-                            effectiveSchema,
-                            rs.getString("routine_comment")
-                        ));
-                    }
+            for (String sql : List.of(
+                buildListObjectsSql("sys_catalog.sys_proc", "sys_catalog.sys_namespace", "sys_catalog.sys_description"),
+                buildListObjectsSql("pg_proc", "pg_namespace", "pg_description")
+            )) {
+                try {
+                    List<ObjectInfo> routines = queryListObjects(sql, effectiveSchema);
+                    result.addAll(routines);
+                    break;
+                } catch (Exception ignored) {
+                    // Kingbase catalog names differ across versions.
                 }
             }
             return result;
         });
+    }
+
+    private static String buildListObjectsSql(String procTable, String nsTable, String descTable) {
+        return "SELECT p.proname AS routine_name, " +
+            "CASE p.prokind WHEN 'p' THEN 'PROCEDURE' ELSE 'FUNCTION' END AS routine_type, " +
+            "d.description AS routine_comment " +
+            "FROM " + procTable + " p " +
+            "JOIN " + nsTable + " n ON n.oid = p.pronamespace " +
+            "LEFT JOIN " + descTable + " d ON d.objoid = p.oid AND d.objsubid = 0 " +
+            "WHERE n.nspname = ? AND p.prokind IN ('p','f') " +
+            "ORDER BY p.proname";
+    }
+
+    private List<ObjectInfo> queryListObjects(String sql, String schema) throws Exception {
+        List<ObjectInfo> result = new ArrayList<>();
+        try (PreparedStatement stmt = requireConnected().prepareStatement(sql)) {
+            stmt.setString(1, schema);
+            try (ResultSet rs = stmt.executeQuery()) {
+                while (rs.next()) {
+                    result.add(new ObjectInfo(
+                        rs.getString("routine_name"),
+                        rs.getString("routine_type"),
+                        schema,
+                        rs.getString("routine_comment")
+                    ));
+                }
+            }
+        }
+        return result;
     }
 
     @Override
@@ -278,6 +354,25 @@ public final class KingbaseAgent extends PostgresLikeAgent {
     private List<ObjectInfo> queryRegularObjects(String schema, MetadataListConstraints constraints) {
         return unchecked(() -> {
             String effectiveSchema = effectiveSchema(schema);
+            List<String> catalogPairs = List.of(
+                "sys_catalog.sys_class,sys_catalog.sys_namespace,sys_catalog.sys_description,sys_catalog.sys_proc",
+                "pg_class,pg_namespace,pg_description,pg_proc"
+            );
+            for (String pair : catalogPairs) {
+                String[] parts = pair.split(",");
+                try {
+                    return queryRegularObjectsWithCatalog(effectiveSchema, constraints, parts[0], parts[1], parts[2], parts[3]);
+                } catch (Exception ignored) {
+                    // Kingbase catalog names differ across versions.
+                }
+            }
+            return List.of();
+        });
+    }
+
+    private List<ObjectInfo> queryRegularObjectsWithCatalog(String effectiveSchema, MetadataListConstraints constraints,
+            String classTable, String nsTable, String descTable, String procTable) {
+        return unchecked(() -> {
             List<ObjectInfo> result = new ArrayList<>();
             List<String> branches = new ArrayList<>();
             List<Object> args = new ArrayList<>();
@@ -285,9 +380,9 @@ public final class KingbaseAgent extends PostgresLikeAgent {
                 StringBuilder tableSql = new StringBuilder("SELECT c.relname AS object_name, ")
                     .append("CASE c.relkind WHEN 'r' THEN 'TABLE' WHEN 'p' THEN 'TABLE' WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED_VIEW' WHEN 'f' THEN 'FOREIGN_TABLE' ELSE 'TABLE' END AS object_type, ")
                     .append("d.description AS object_comment ")
-                    .append("FROM sys_catalog.sys_class c ")
-                    .append("JOIN sys_catalog.sys_namespace n ON n.oid = c.relnamespace ")
-                    .append("LEFT JOIN sys_catalog.sys_description d ON d.objoid = c.oid AND d.objsubid = 0 ")
+                    .append("FROM " + classTable + " c ")
+                    .append("JOIN " + nsTable + " n ON n.oid = c.relnamespace ")
+                    .append("LEFT JOIN " + descTable + " d ON d.objoid = c.oid AND d.objsubid = 0 ")
                     .append("WHERE n.nspname = ? AND c.relkind IN ('r','p','v','m','f')");
                 args.add(effectiveSchema);
                 appendRelkindPredicate(tableSql, args, constraints);
@@ -298,9 +393,9 @@ public final class KingbaseAgent extends PostgresLikeAgent {
                 StringBuilder routineSql = new StringBuilder("SELECT p.proname AS object_name, ")
                     .append("CASE p.prokind WHEN 'p' THEN 'PROCEDURE' ELSE 'FUNCTION' END AS object_type, ")
                     .append("d.description AS object_comment ")
-                    .append("FROM sys_catalog.sys_proc p ")
-                    .append("JOIN sys_catalog.sys_namespace n ON n.oid = p.pronamespace ")
-                    .append("LEFT JOIN sys_catalog.sys_description d ON d.objoid = p.oid AND d.objsubid = 0 ")
+                    .append("FROM " + procTable + " p ")
+                    .append("JOIN " + nsTable + " n ON n.oid = p.pronamespace ")
+                    .append("LEFT JOIN " + descTable + " d ON d.objoid = p.oid AND d.objsubid = 0 ")
                     .append("WHERE n.nspname = ?");
                 args.add(effectiveSchema);
                 appendRoutineKindPredicate(routineSql, args, constraints);
@@ -360,19 +455,26 @@ public final class KingbaseAgent extends PostgresLikeAgent {
         return unchecked(() -> {
             String source = "";
             String prokind = "PROCEDURE".equalsIgnoreCase(objectType) ? "p" : "f";
-            String sql = "SELECT sys_get_functiondef(p.oid) AS source " +
-                "FROM sys_catalog.sys_proc p " +
-                "JOIN sys_catalog.sys_namespace n ON n.oid = p.pronamespace " +
-                "WHERE n.nspname = ? AND p.proname = ? AND p.prokind = ? " +
-                "ORDER BY p.oid LIMIT 1";
-            try (PreparedStatement stmt = requireConnected().prepareStatement(sql)) {
-                stmt.setString(1, effectiveSchema(schema));
-                stmt.setString(2, name);
-                stmt.setString(3, prokind);
-                try (ResultSet rs = stmt.executeQuery()) {
-                    if (rs.next()) {
-                        source = coalesce(rs.getString("source"));
+            for (String sql : List.of(
+                "SELECT sys_get_functiondef(p.oid) AS source " +
+                    "FROM sys_catalog.sys_proc p JOIN sys_catalog.sys_namespace n ON n.oid = p.pronamespace " +
+                    "WHERE n.nspname = ? AND p.proname = ? AND p.prokind = ? ORDER BY p.oid LIMIT 1",
+                "SELECT pg_get_functiondef(p.oid) AS source " +
+                    "FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace " +
+                    "WHERE n.nspname = ? AND p.proname = ? AND p.prokind = ? ORDER BY p.oid LIMIT 1"
+            )) {
+                try (PreparedStatement stmt = requireConnected().prepareStatement(sql)) {
+                    stmt.setString(1, effectiveSchema(schema));
+                    stmt.setString(2, name);
+                    stmt.setString(3, prokind);
+                    try (ResultSet rs = stmt.executeQuery()) {
+                        if (rs.next()) {
+                            source = coalesce(rs.getString("source"));
+                            if (!source.isEmpty()) break;
+                        }
                     }
+                } catch (Exception ignored) {
+                    // Kingbase catalog names differ across versions.
                 }
             }
             return new ObjectSource(name, objectType, effectiveSchema(schema), source);
@@ -392,49 +494,76 @@ public final class KingbaseAgent extends PostgresLikeAgent {
 
     private List<ColumnInfo> getRegularColumns(String schema, String table, Set<String> primaryKeys) {
         return unchecked(() -> {
-            List<ColumnInfo> result = new ArrayList<>();
-            String sql = "SELECT a.attname AS column_name, " +
-                "format_type(a.atttypid, a.atttypmod) AS data_type, " +
-                "NOT a.attnotnull AS is_nullable, " +
-                "sys_get_expr(ad.adbin, ad.adrelid) AS column_default, " +
-                "d.description AS column_comment, " +
-                "CASE WHEN t.typname = 'numeric' AND a.atttypmod > 0 " +
-                "THEN ((a.atttypmod - 4) >> 16) & 65535 ELSE NULL END AS numeric_precision, " +
-                "CASE WHEN t.typname = 'numeric' AND a.atttypmod > 0 " +
-                "THEN (a.atttypmod - 4) & 65535 ELSE NULL END AS numeric_scale, " +
-                "CASE WHEN t.typname IN ('varchar', 'bpchar') AND a.atttypmod > 0 " +
-                "THEN a.atttypmod - 4 ELSE NULL END AS character_maximum_length " +
-                "FROM sys_catalog.sys_attribute a " +
-                "JOIN sys_catalog.sys_type t ON t.oid = a.atttypid " +
-                "JOIN sys_catalog.sys_class c ON c.oid = a.attrelid " +
-                "JOIN sys_catalog.sys_namespace n ON n.oid = c.relnamespace " +
-                "LEFT JOIN sys_catalog.sys_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum " +
-                "LEFT JOIN sys_catalog.sys_description d ON d.objoid = a.attrelid AND d.objsubid = a.attnum " +
-                "WHERE n.nspname = " + sqlString(effectiveSchema(schema)) +
-                " AND c.relname = " + sqlString(table) + " " +
-                "AND a.attnum > 0 AND NOT a.attisdropped " +
-                "ORDER BY a.attnum";
-            try (Statement stmt = requireConnected().createStatement()) {
-                try (ResultSet rs = stmt.executeQuery(sql)) {
-                    while (rs.next()) {
-                        String columnName = rs.getString("column_name");
-                        result.add(new ColumnInfo(
-                            columnName,
-                            rs.getString("data_type"),
-                            rs.getBoolean("is_nullable"),
-                            rs.getString("column_default"),
-                            primaryKeys.contains(columnName),
-                            null,
-                            rs.getString("column_comment"),
-                            intObject(rs, "numeric_precision"),
-                            intObject(rs, "numeric_scale"),
-                            intObject(rs, "character_maximum_length")
-                        ));
-                    }
+            String effective = effectiveSchema(schema);
+            String quotedSchema = sqlString(effective);
+            String quotedTable = sqlString(table);
+            for (String sql : List.of(
+                buildRegularColumnsSql("sys_catalog.sys_attribute", "sys_catalog.sys_type", "sys_catalog.sys_class",
+                    "sys_catalog.sys_namespace", "sys_catalog.sys_attrdef", "sys_catalog.sys_description",
+                    "sys_get_expr(ad.adbin, ad.adrelid)", quotedSchema, quotedTable),
+                buildRegularColumnsSql("pg_attribute", "pg_type", "pg_class",
+                    "pg_namespace", "pg_attrdef", "pg_description",
+                    "pg_get_expr(ad.adbin, ad.adrelid)", quotedSchema, quotedTable)
+            )) {
+                try {
+                    List<ColumnInfo> result = queryRegularColumns(sql, primaryKeys);
+                    if (!result.isEmpty()) return result;
+                } catch (Exception ignored) {
+                    // Kingbase catalog names differ across versions.
                 }
             }
-            return result;
+            return Collections.emptyList();
         });
+    }
+
+    private static String buildRegularColumnsSql(String attrTable, String typeTable, String classTable,
+            String nsTable, String attrdefTable, String descTable, String getExprFunc,
+            String quotedSchema, String quotedTable) {
+        return "SELECT a.attname AS column_name, " +
+            "format_type(a.atttypid, a.atttypmod) AS data_type, " +
+            "NOT a.attnotnull AS is_nullable, " +
+            getExprFunc + " AS column_default, " +
+            "d.description AS column_comment, " +
+            "CASE WHEN t.typname = 'numeric' AND a.atttypmod > 0 " +
+            "THEN ((a.atttypmod - 4) >> 16) & 65535 ELSE NULL END AS numeric_precision, " +
+            "CASE WHEN t.typname = 'numeric' AND a.atttypmod > 0 " +
+            "THEN (a.atttypmod - 4) & 65535 ELSE NULL END AS numeric_scale, " +
+            "CASE WHEN t.typname IN ('varchar', 'bpchar') AND a.atttypmod > 0 " +
+            "THEN a.atttypmod - 4 ELSE NULL END AS character_maximum_length " +
+            "FROM " + attrTable + " a " +
+            "JOIN " + typeTable + " t ON t.oid = a.atttypid " +
+            "JOIN " + classTable + " c ON c.oid = a.attrelid " +
+            "JOIN " + nsTable + " n ON n.oid = c.relnamespace " +
+            "LEFT JOIN " + attrdefTable + " ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum " +
+            "LEFT JOIN " + descTable + " d ON d.objoid = a.attrelid AND d.objsubid = a.attnum " +
+            "WHERE n.nspname = " + quotedSchema +
+            " AND c.relname = " + quotedTable + " " +
+            "AND a.attnum > 0 AND NOT a.attisdropped " +
+            "ORDER BY a.attnum";
+    }
+
+    private List<ColumnInfo> queryRegularColumns(String sql, Set<String> primaryKeys) throws Exception {
+        List<ColumnInfo> result = new ArrayList<>();
+        try (Statement stmt = requireConnected().createStatement()) {
+            try (ResultSet rs = stmt.executeQuery(sql)) {
+                while (rs.next()) {
+                    String columnName = rs.getString("column_name");
+                    result.add(new ColumnInfo(
+                        columnName,
+                        rs.getString("data_type"),
+                        rs.getBoolean("is_nullable"),
+                        rs.getString("column_default"),
+                        primaryKeys.contains(columnName),
+                        null,
+                        rs.getString("column_comment"),
+                        intObject(rs, "numeric_precision"),
+                        intObject(rs, "numeric_scale"),
+                        intObject(rs, "character_maximum_length")
+                    ));
+                }
+            }
+        }
+        return result;
     }
 
     private List<ColumnInfo> getInformationSchemaColumns(String schema, String table, Set<String> primaryKeys) {
@@ -472,44 +601,67 @@ public final class KingbaseAgent extends PostgresLikeAgent {
     @Override
     public List<IndexInfo> listIndexes(String schema, String table) {
         return unchecked(() -> {
-            Map<String, CatalogIndexBuilder> indexes = new LinkedHashMap<>();
-            String sql = "SELECT i.relname AS index_name, am.amname AS index_type, " +
-                "ix.indisunique AS is_unique, ix.indisprimary AS is_primary, " +
-                "a.attname AS column_name, pos.n AS ordinal_position " +
-                "FROM SYS_CATALOG.SYS_INDEX ix " +
-                "JOIN SYS_CATALOG.SYS_CLASS t ON t.oid = ix.indrelid " +
-                "JOIN SYS_CATALOG.SYS_CLASS i ON i.oid = ix.indexrelid " +
-                "JOIN SYS_CATALOG.SYS_NAMESPACE n ON n.oid = t.relnamespace " +
-                "JOIN SYS_CATALOG.SYS_AM am ON am.oid = i.relam " +
-                "JOIN generate_series(1, 64) AS pos(n) ON pos.n <= array_length(string_to_array(ix.indkey::text, ' '), 1) " +
-                "JOIN SYS_CATALOG.SYS_ATTRIBUTE a ON a.attrelid = t.oid AND a.attnum = (string_to_array(ix.indkey::text, ' '))[pos.n]::int2 " +
-                "WHERE n.nspname = " + sqlString(effectiveSchema(schema)) +
-                " AND t.relname = " + sqlString(table) + " " +
-                "ORDER BY i.relname, pos.n";
-            try (Statement stmt = requireConnected().createStatement()) {
-                try (ResultSet rs = stmt.executeQuery(sql)) {
-                    while (rs.next()) {
-                        String name = rs.getString("index_name");
-                        CatalogIndexBuilder builder = indexes.get(name);
-                        if (builder == null) {
-                            builder = new CatalogIndexBuilder(
-                                name,
-                                rs.getBoolean("is_unique"),
-                                rs.getBoolean("is_primary"),
-                                rs.getString("index_type")
-                            );
-                            indexes.put(name, builder);
-                        }
-                        builder.columns.add(rs.getString("column_name"));
-                    }
+            String quotedSchema = sqlString(effectiveSchema(schema));
+            String quotedTable = sqlString(table);
+            for (String sql : List.of(
+                buildListIndexesSql("SYS_CATALOG.SYS_INDEX", "SYS_CATALOG.SYS_CLASS", "SYS_CATALOG.SYS_NAMESPACE",
+                    "SYS_CATALOG.SYS_AM", "SYS_CATALOG.SYS_ATTRIBUTE", quotedSchema, quotedTable),
+                buildListIndexesSql("pg_index", "pg_class", "pg_namespace",
+                    "pg_am", "pg_attribute", quotedSchema, quotedTable)
+            )) {
+                try {
+                    List<IndexInfo> result = queryListIndexes(sql);
+                    if (!result.isEmpty()) return result;
+                } catch (Exception ignored) {
+                    // Kingbase catalog names differ across versions.
                 }
             }
-            List<IndexInfo> result = new ArrayList<>();
-            for (CatalogIndexBuilder index : indexes.values()) {
-                result.add(new IndexInfo(index.name, index.columns, index.unique, index.primary, null, index.indexType, null, null));
-            }
-            return result;
+            return Collections.emptyList();
         });
+    }
+
+    private static String buildListIndexesSql(String indexTable, String classTable, String nsTable,
+            String amTable, String attrTable, String quotedSchema, String quotedTable) {
+        return "SELECT i.relname AS index_name, am.amname AS index_type, " +
+            "ix.indisunique AS is_unique, ix.indisprimary AS is_primary, " +
+            "a.attname AS column_name, pos.n AS ordinal_position " +
+            "FROM " + indexTable + " ix " +
+            "JOIN " + classTable + " t ON t.oid = ix.indrelid " +
+            "JOIN " + classTable + " i ON i.oid = ix.indexrelid " +
+            "JOIN " + nsTable + " n ON n.oid = t.relnamespace " +
+            "JOIN " + amTable + " am ON am.oid = i.relam " +
+            "JOIN generate_series(1, 64) AS pos(n) ON pos.n <= array_length(string_to_array(ix.indkey::text, ' '), 1) " +
+            "JOIN " + attrTable + " a ON a.attrelid = t.oid AND a.attnum = (string_to_array(ix.indkey::text, ' '))[pos.n]::int2 " +
+            "WHERE n.nspname = " + quotedSchema +
+            " AND t.relname = " + quotedTable + " " +
+            "ORDER BY i.relname, pos.n";
+    }
+
+    private List<IndexInfo> queryListIndexes(String sql) throws Exception {
+        Map<String, CatalogIndexBuilder> indexes = new LinkedHashMap<>();
+        try (Statement stmt = requireConnected().createStatement()) {
+            try (ResultSet rs = stmt.executeQuery(sql)) {
+                while (rs.next()) {
+                    String name = rs.getString("index_name");
+                    CatalogIndexBuilder builder = indexes.get(name);
+                    if (builder == null) {
+                        builder = new CatalogIndexBuilder(
+                            name,
+                            rs.getBoolean("is_unique"),
+                            rs.getBoolean("is_primary"),
+                            rs.getString("index_type")
+                        );
+                        indexes.put(name, builder);
+                    }
+                    builder.columns.add(rs.getString("column_name"));
+                }
+            }
+        }
+        List<IndexInfo> result = new ArrayList<>();
+        for (CatalogIndexBuilder index : indexes.values()) {
+            result.add(new IndexInfo(index.name, index.columns, index.unique, index.primary, null, index.indexType, null, null));
+        }
+        return result;
     }
 
     @Override
